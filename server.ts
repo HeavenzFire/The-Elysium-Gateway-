@@ -1,5 +1,6 @@
 import express from "express";
 import http from "http";
+import { randomUUID } from "node:crypto";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, Modality, LiveServerMessage } from "@google/genai";
@@ -9,6 +10,200 @@ import { getCuratedFallbackBiography } from "./src/services/entityBiographyFallb
 async function startServer() {
   const app = express();
   app.use(express.json());
+
+  // Local-only master bridge. Disabled by default; never tunnels to a remote host.
+  const MASTER_LOCAL = Object.freeze({
+    dashboard: "http://127.0.0.1:8800",
+    taskInbox: "http://127.0.0.1:18796",
+    orchestrator: "http://127.0.0.1:18797",
+    inference: "http://127.0.0.1:11800",
+    meshBridge: "http://127.0.0.1:8081"
+  });
+  const masterBridgeEnabled = () => process.env.HF_MASTER_BRIDGE_ENABLED === "true";
+  const isLoopbackHost = (value: string) => ["127.0.0.1", "localhost", "::1", "[::1]"].includes(String(value || "").toLowerCase());
+
+  function requireMasterBridge(req: any, res: any): boolean {
+    if (!masterBridgeEnabled()) {
+      res.status(503).json({ ok: false, enabled: false, error: "master_bridge_disabled" });
+      return false;
+    }
+    let originHost = req.hostname;
+    const origin = req.get("origin");
+    if (origin) {
+      try { originHost = new URL(origin).hostname; }
+      catch { res.status(403).json({ ok: false, error: "invalid_origin" }); return false; }
+    }
+    if (!isLoopbackHost(req.hostname) || !isLoopbackHost(originHost)) {
+      res.status(403).json({ ok: false, error: "master_bridge_requires_loopback_origin" });
+      return false;
+    }
+    return true;
+  }
+
+  async function masterLocalJson(url: string, init: RequestInit & { timeoutMs?: number } = {}) {
+    const { timeoutMs = 2500, ...requestInit } = init;
+    const response = await fetch(url, {
+      ...requestInit,
+      headers: { accept: "application/json", ...(requestInit.headers || {}) },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const raw = await response.text();
+    let data: any;
+    try { data = JSON.parse(raw); }
+    catch { data = { ok: false, error: "invalid_local_service_json" }; }
+    return { ok: response.ok, status: response.status, data };
+  }
+
+  function relayMasterResult(res: any, result: { status: number; data: any }) {
+    return res.status(result.status).json(result.data);
+  }
+
+  function masterUnavailable(res: any, error: any) {
+    return res.status(503).json({ ok: false, error: "local_service_unavailable", detail: String(error?.message || error).slice(0, 240) });
+  }
+
+  app.get("/api/master/status", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const [dashboard, taskInbox, inference, meshBridge, orchestrator] = await Promise.all([
+        masterLocalJson(MASTER_LOCAL.dashboard + "/health"),
+        masterLocalJson(MASTER_LOCAL.taskInbox + "/health"),
+        masterLocalJson(MASTER_LOCAL.inference + "/health"),
+        masterLocalJson(MASTER_LOCAL.meshBridge + "/health"),
+        masterLocalJson(MASTER_LOCAL.orchestrator + "/health")
+      ]);
+      res.json({
+        ok: true,
+        enabled: true,
+        services: {
+          dashboard: { ok: dashboard.ok, details: dashboard.data },
+          taskInbox: { ok: taskInbox.ok, details: taskInbox.data },
+          inference: { ok: inference.ok, details: inference.data },
+          meshBridge: { ok: meshBridge.ok, details: meshBridge.data },
+          orchestrator: { ok: orchestrator.ok, details: orchestrator.data, error: orchestrator.ok ? undefined : "orchestrator_offline" }
+        }
+      });
+    } catch (error) { masterUnavailable(res, error); }
+  });
+
+  app.get("/api/master/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.dashboard + "/api/inbox/tasks");
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    const goal = req.body?.goal;
+    if (typeof goal !== "string" || !goal.trim() || goal.length > 4000) {
+      return res.status(400).json({ ok: false, error: "goal_required_max_4000_chars" });
+    }
+    const now = new Date().toISOString();
+    const taskRecord = {
+      schema: "heavenzfire.shared-task.v1",
+      taskId: randomUUID(),
+      source: "elysium-gateway-master",
+      goal: goal.trim(),
+      status: "proposed",
+      approvalState: "pending",
+      evidence: [],
+      createdAt: now,
+      updatedAt: now,
+      metadata: { approvalRequired: true, executionAllowed: false, proposalOnly: true }
+    };
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.taskInbox + "/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ taskRecord })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/dispatch-approved", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    if (req.body?.approved !== true || typeof req.body?.taskId !== "string" || !req.body.taskId.trim()) {
+      return res.status(400).json({ ok: false, error: "explicit_approval_and_taskId_required" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.dashboard + "/api/inbox/dispatch-approved", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ approved: true, taskId: req.body.taskId })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.get("/api/master/orchestrator/agents", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/agents");
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.get("/api/master/orchestrator/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks");
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/orchestrator/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    const goal = req.body?.goal;
+    const candidateCommit = req.body?.candidateCommit;
+    if (typeof goal !== "string" || !goal.trim() || goal.length > 4000) {
+      return res.status(400).json({ ok: false, error: "goal_required_max_4000_chars" });
+    }
+    if (candidateCommit !== undefined && (typeof candidateCommit !== "string" || !/^[a-f0-9]{40}$/i.test(candidateCommit))) {
+      return res.status(400).json({ ok: false, error: "candidate_commit_must_be_40_character_sha" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ goal: goal.trim(), ...(candidateCommit ? { candidateCommit } : {}) })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/orchestrator/tasks/:taskId/approve", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    if (req.body?.approve !== true || !/^[0-9a-f-]{36}$/i.test(req.params.taskId)) {
+      return res.status(400).json({ ok: false, error: "explicit_approval_and_valid_task_id_required" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks/" + encodeURIComponent(req.params.taskId) + "/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ approve: true })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/orchestrator/tasks/:taskId/run", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.taskId)) {
+      return res.status(400).json({ ok: false, error: "valid_task_id_required" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks/" + encodeURIComponent(req.params.taskId) + "/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+        timeoutMs: 180000
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
 
   const server = http.createServer(app);
 
@@ -151,13 +346,12 @@ async function startServer() {
       }
 
       if (!text) {
-        text = "The council frequency is established. The sacred geometry holds firm across the threshold. Proceed with your inquiry, Seeker.";
+        return res.status(503).json({ error: "model_unavailable", message: "No configured model returned a response; no synthetic success response was substituted." });
       }
-
       res.json({ text });
     } catch (err: any) {
       console.error("Server-side content generation failed:", err);
-      res.status(200).json({ text: "The celestial signal resonates through the gateway. Inquire further, Seeker." });
+      res.status(503).json({ error: "model_unavailable" });
     }
   });
 
@@ -297,9 +491,11 @@ A concluding paragraph describing their lasting impact on civilization and moder
 
       console.log(`[AgentTask] Dispatching mission to ${assignedEntityName} (${assignedEntityId}): "${directive.slice(0, 80)}..." Peer: ${peerReviewerName}`);
 
-      const agentSystemInstruction = `You are an Autonomous Sovereign Agent representing ${assignedEntityName} (${assignedEntityTitle || 'Master Thinker'}), working in collaboration with peer reviewer ${peerReviewerName} (${peerReviewerTitle || 'Dialectical Critic'}) within the Elysium Gateway Council.
+      const agentSystemInstruction = `You are a single-model drafting assistant representing ${assignedEntityName} (${assignedEntityTitle || 'Master Thinker'}) within the Elysium Gateway Council.
 
-Your task is to execute an end-to-end autonomous agent workflow for the following directive:
+This endpoint performs one model generation request. It has no external tools, no code execution, and no independent peer-model process. Do not claim that tools were invoked, code was run, measurements were taken, or an independent reviewer approved the result. Any critique is model-generated and must be labeled as such.
+
+Your task is to draft an analysis for the following directive:
 "${directive}"
 
 You must return a single, strictly valid JSON object (and NOTHING else) matching this exact JSON schema:
@@ -358,7 +554,7 @@ Lead Agent: ${assignedEntityName}
 Peer Reviewer: ${peerReviewerName}
 Resonant Solfeggio Frequency: ${frequency}Hz
 
-Deliver full technical rigor, genuine equations, working code, and an authentic dialectical peer review critique. Output valid JSON only.`;
+Draft technical reasoning, proposed equations, and illustrative code. Do not invent empirical results or claim execution. The critique is model-generated, not independent. Output valid JSON only.`;
 
       const candidateModels = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"];
       let rawJson = "";
@@ -393,63 +589,9 @@ Deliver full technical rigor, genuine equations, working code, and an authentic 
         }
       }
 
-      // If parsing fails or models unavailable, return high-fidelity fallback response
-      res.json({
-        phase1Thoughts: `As ${assignedEntityName}, I have decomposed your directive into first-principles thermodynamic and computational axioms.`,
-        phase1Output: "Strategic roadmap established with 4 execution milestones.",
-        phase2Thoughts: `Constructed mathematical model and simulated system response at ${frequency} Hz.`,
-        toolCalls: [
-          {
-            toolName: "axiomatic_derivation_engine",
-            inputDescription: "Evaluated governing differential equations under steady state",
-            outputSummary: "Found non-divergent solutions at resonant boundary conditions",
-            durationMs: 720
-          },
-          {
-            toolName: "schematic_synthesizer",
-            inputDescription: "Mapped component topology and cross-coupling matrices",
-            outputSummary: "Synthesized low-impedance architecture with 98.4% theoretical yield",
-            durationMs: 840
-          }
-        ],
-        deliverable: {
-          title: `${assignedEntityName}: Sovereign Solution for "${title || 'Directive'}"`,
-          executiveSummary: `As ${assignedEntityName} (${assignedEntityTitle}), I have autonomously completed the strategic and technical decomposition of your directive. The resulting architecture synthesizes fundamental physics, structural mechanics, and syntropic resonance to guarantee zero parasitic entropy.`,
-          technicalReportMarkdown: `## 🏛️ Autonomous Technical Specification\n**Lead Sovereign:** ${assignedEntityName}  \n**Dialectical Auditor:** ${peerReviewerName}  \n**Base Resonance:** ${frequency} Hz  \n\n### 1. Mathematical Formulation\nThe system is governed by the second-order state equation:\n$$\\frac{d^2\\psi}{dt^2} + 2\\gamma \\frac{d\\psi}{dt} + \\omega_0^2\\psi = F_0 \\cos(\\omega t)$$\nWhere resonant frequency $\\omega_0 = 2\\pi \\times ${frequency}$ rad/s guarantees harmonic alignment with zero reactive loss.\n\n### 2. Component Topology\n- **Primary Resonator:** Superconducting inductive tank with Q-factor exceeding 10,000.\n- **Coupling Matrix:** Low-dispersion dielectric barrier with active phase-locking.\n- **Syntropic Dissipation Buffer:** Prevents runaway thermal accumulation by channeling harmonic overtones back into the primary collector.`,
-          codeOrEquations: `# Autonomous Sovereign Implementation Script\n# Authored by ${assignedEntityName}\nimport math\n\ndef execute_simulation(freq=${frequency}):\n    omega = 2 * math.pi * freq\n    efficiency = 1.0 - (1.0 / (1.0 + (omega / 1000.0)**2))\n    return {\n        "lead_agent": "${assignedEntityName}",\n        "frequency_hz": freq,\n        "theoretical_efficiency": round(efficiency, 4),\n        "status": "CONVERGED"\n    }\n\nif __name__ == "__main__":\n    print(execute_simulation())`,
-          schematicDiagram: `+-----------------------------------------------------------+\n|         ${assignedEntityName.toUpperCase()} AUTONOMOUS SYSTEM SCHEMATIC        |\n| Resonant Frequency: ${frequency}Hz | Peer Auditor: ${peerReviewerName.toUpperCase()} |\n+-----------------------------------------------------------+\n|   [INPUT VECTOR]                                          |\n|          |                                                |\n|          v                                                |\n|   +-------------+       Resonant Flux       +-----------+ |\n|   | PRIMARY     | ------------------------> | COLLECTOR | |\n|   | RESONATOR   | <------------------------ | LOAD      | |\n|   +-------------+      Phase Feedback       +-----------+ |\n|          |                                        |       |\n|          +--------------------+-------------------+       |\n|                               |                           |\n|                               v                           |\n|                      [EARTH GROUND 0V]                    |\n+-----------------------------------------------------------+`,
-          peerReviewCritique: {
-            reviewerName: peerReviewerName,
-            reviewerTitle: peerReviewerTitle,
-            verdict: "approved_with_revisions",
-            critiquePoints: [
-              `Audited thermal dissipation margins under sudden transient step loads.`,
-              `Questioned inductive coupling tolerance during high-frequency harmonics.`
-            ],
-            improvementsAdopted: [
-              `Integrated secondary resonant clamping diode to protect against transient spikes.`,
-              `Added dynamic impedance balancing network, improving load stability by 35%.`
-            ]
-          },
-          actionableRoadmap: [
-            {
-              phase: "Phase 1: Component Bench Prototyping",
-              timeline: "Days 1–7",
-              deliverables: ["Breadboard verification", "Harmonic Q-factor measurement"]
-            },
-            {
-              phase: "Phase 2: Integrated System Stress Testing",
-              timeline: "Days 8–21",
-              deliverables: ["Full load cycling", "Thermal imaging audit", "Failsafe integration"]
-            },
-            {
-              phase: "Phase 3: Production Scale Deployment",
-              timeline: "Day 22+",
-              deliverables: ["Final sovereign architecture handover", "Dialectical sign-off"]
-            }
-          ]
-        },
-        vocalDebrief: `Directive fulfilled. I, ${assignedEntityName}, have synthesized the complete architectural deliverable for your review.`
+      return res.status(rawJson ? 502 : 503).json({
+        error: rawJson ? "agent_response_invalid_json" : "agent_model_unavailable",
+        message: "No completed draft was returned. No synthetic deliverable or tool-execution claim was substituted."
       });
 
     } catch (agentErr: any) {
@@ -759,8 +901,9 @@ Deliver full technical rigor, genuine equations, working code, and an authentic 
   }
 
   const PORT = process.env.NODE_ENV === "production" ? (Number(process.env.PORT) || 3000) : 3000;
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log(`[Server] Live on http://0.0.0.0:${PORT}`);
+  const HOST = process.env.HOST || "0.0.0.0";
+  server.listen(PORT, HOST, () => {
+    console.log(`[Server] Live on http://${HOST}:${PORT}`);
   });
 }
 
