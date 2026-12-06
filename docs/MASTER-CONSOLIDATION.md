@@ -12,6 +12,22 @@ This branch establishes **The-Elysium-Gateway-** as the canonical user interface
 | Local Unified Field services | Dashboard 8800, task inbox 18796, inference gateway 11800, runtime 11801, mesh 8081 | Health visibility and proposal transport; explicit dispatch remains gated |
 | Local 16-role orchestrator | Specialist role manifest and proposal/approve/run lifecycle on 18797 | Optional specialist analysis adapter; offline at the time of inspection |
 
+## Preserved AI Studio inventory
+
+The version registry records these known projects without assuming that they share a repository or can be safely merged from names alone:
+
+- Elysium Gateway — Legacy Symposium / R&D
+- The Elysium Gateway — current broader thinkers/council app; project ID `7da00255-9348-4cbb-b553-4579e40c33f5`
+- Genesis Gold Resonance Chamber
+- Spiritus Animus Control Center
+- Sovereign Neural Environment & Planetary Mesh Controller
+- Symbolic Synthesis Layer / Engine
+- Autonomous R&D
+- AI Physics Lab
+- Other related Legacy AI Studio apps (individual identities pending)
+
+The exact app IDs and exports for projects other than the current app are not yet available in the inspected browser session. Their records remain `inventory-pending`. The current AI Studio project's GitHub repository mapping is also explicitly unverified. The UI and machine-readable source registry expose these gaps rather than guessing.
+
 ## Wired in this increment
 
 - A master control panel is mounted in the Gateway UI.
