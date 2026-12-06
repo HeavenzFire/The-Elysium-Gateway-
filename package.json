@@ -8,7 +8,9 @@
     "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:master": "node --test tests/master-agent-registry.test.mjs",
+    "start:master": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\\\scripts\\\\Start-Elysium-Master.ps1"
   },
   "dependencies": {
     "@google/genai": "^2.17.1",
