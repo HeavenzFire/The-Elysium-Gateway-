@@ -367,5 +367,6 @@ export class AgentTaskService {
       this.saveTask(failedTask);
       onProgress?.(failedTask);
       return failedTask;
+    }
   }
 }
