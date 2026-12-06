@@ -65,12 +65,16 @@ async function startServer() {
   app.get("/api/master/status", async (req, res) => {
     if (!requireMasterBridge(req, res)) return;
     try {
+      const probe = async (url: string) => {
+        try { return await masterLocalJson(url); }
+        catch (error) { return { ok: false, status: 503, data: { ok: false, error: String(error?.message || error).slice(0, 160) } }; }
+      };
       const [dashboard, taskInbox, inference, meshBridge, orchestrator] = await Promise.all([
-        masterLocalJson(MASTER_LOCAL.dashboard + "/health"),
-        masterLocalJson(MASTER_LOCAL.taskInbox + "/health"),
-        masterLocalJson(MASTER_LOCAL.inference + "/health"),
-        masterLocalJson(MASTER_LOCAL.meshBridge + "/health"),
-        masterLocalJson(MASTER_LOCAL.orchestrator + "/health")
+        probe(MASTER_LOCAL.dashboard + "/health"),
+        probe(MASTER_LOCAL.taskInbox + "/health"),
+        probe(MASTER_LOCAL.inference + "/health"),
+        probe(MASTER_LOCAL.meshBridge + "/health"),
+        probe(MASTER_LOCAL.orchestrator + "/health")
       ]);
       res.json({
         ok: true,
@@ -503,14 +507,7 @@ You must return a single, strictly valid JSON object (and NOTHING else) matching
   "phase1Thoughts": "Your cognitive decomposition, first principles identified, and strategic plan.",
   "phase1Output": "Summary of strategic milestones.",
   "phase2Thoughts": "Your deep technical modeling and equations/algorithms constructed.",
-  "toolCalls": [
-    {
-      "toolName": "name_of_specialized_tool_called",
-      "inputDescription": "Description of what was fed into the tool",
-      "outputSummary": "Empirical or mathematical output computed",
-      "durationMs": 650
-    }
-  ],
+  "toolCalls": [],
   "deliverable": {
     "title": "Clear formal title of the deliverable",
     "executiveSummary": "2-3 paragraphs of rigorous executive synthesis in the distinctive voice of ${assignedEntityName}.",
