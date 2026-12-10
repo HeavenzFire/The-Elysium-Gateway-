@@ -1,3 +1,4 @@
+import "dotenv/config";
 import express from "express";
 import http from "http";
 import { randomUUID } from "node:crypto";
@@ -9,7 +10,13 @@ import { getCuratedFallbackBiography } from "./src/services/entityBiographyFallb
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.disable("x-powered-by");
+  app.use(express.json({ limit: "128kb" }));
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    next();
+  });
 
   // Local-only master bridge. Disabled by default; never tunnels to a remote host.
   const MASTER_LOCAL = Object.freeze({
@@ -350,12 +357,19 @@ async function startServer() {
       }
 
       if (!text) {
-        return res.status(503).json({ error: "model_unavailable", message: "No configured model returned a response; no synthetic success response was substituted." });
+        return res.status(502).json({
+          error: "The model provider returned no content. No response was generated.",
+          code: "MODEL_EMPTY_RESPONSE"
+        });
       }
-      res.json({ text });
+
+      return res.json({ text });
     } catch (err: any) {
       console.error("Server-side content generation failed:", err);
-      res.status(503).json({ error: "model_unavailable" });
+      res.status(502).json({
+        error: "The model provider request failed. No response was generated.",
+        code: "MODEL_PROVIDER_UNAVAILABLE"
+      });
     }
   });
 
@@ -434,18 +448,16 @@ A concluding paragraph describing their lasting impact on civilization and moder
           });
           candidate = plainResult.candidates?.[0];
           text = plainResult.text || candidate?.content?.parts?.map((p: any) => p.text).filter(Boolean).join("\n") || "";
-          sources = [
-            { title: `${entityName} - Historical Reference & Archives`, uri: `https://en.wikipedia.org/wiki/${encodeURIComponent(entityName.replace(/ /g, '_'))}` }
-          ];
-          isGrounded = true;
+          // Direct synthesis is not search-grounded; do not invent a source citation.
+          sources = [];
+          isGrounded = false;
         }
       } catch (geminiError: any) {
         console.warn(`[EntityBio] Gemini call encountered rate-limit/quota error (${geminiError.status || geminiError.message}). Serving resilient curated archival fallback for ${entityName}.`);
         text = getCuratedFallbackBiography(entityId, entityName, title, subTitle);
-        sources = [
-          { title: `${entityName} - Classical & Historical Archival Reference`, uri: `https://en.wikipedia.org/wiki/${encodeURIComponent(entityName.replace(/ /g, '_'))}` }
-        ];
-        isGrounded = true;
+        // Curated local fallback is useful but is not live-search evidence.
+        sources = [];
+        isGrounded = false;
       }
 
       res.json({
@@ -460,13 +472,9 @@ A concluding paragraph describing their lasting impact on civilization and moder
       });
     } catch (err: any) {
       console.error("Server-side entity biography handler unexpected failure:", err);
-      res.status(200).json({
-        entityId: req.body?.entityId,
-        entityName: req.body?.entityName || "Historical Sovereign",
-        biographyMarkdown: `### 🏛️ Historical Dossier\n**Archival Record for ${req.body?.entityName || 'Entity'}**\n\nHistorically documented figure within the Council.`,
-        sources: [],
-        grounded: false,
-        isFallback: true
+      res.status(502).json({
+        error: "Biography generation failed. No verified biography was produced.",
+        code: "BIOGRAPHY_PROVIDER_UNAVAILABLE"
       });
     }
   });
@@ -489,18 +497,25 @@ A concluding paragraph describing their lasting impact on civilization and moder
         frequency = 432
       } = req.body;
 
-      if (!directive) {
-        return res.status(400).json({ error: "Directive is required for agent execution" });
+      if (typeof directive !== "string" || !directive.trim()) {
+        return res.status(400).json({ error: "A non-empty directive is required for agent execution" });
+      }
+      if (directive.length > 12000) {
+        return res.status(413).json({ error: "Directive exceeds the 12,000 character limit" });
       }
 
-      console.log(`[AgentTask] Dispatching mission to ${assignedEntityName} (${assignedEntityId}): "${directive.slice(0, 80)}..." Peer: ${peerReviewerName}`);
+      console.log("[AgentTask] Starting bounded model-analysis request.");
 
       const agentSystemInstruction = `You are a single-model drafting assistant representing ${assignedEntityName} (${assignedEntityTitle || 'Master Thinker'}) within the Elysium Gateway Council.
 
-This endpoint performs one model generation request. It has no external tools, no code execution, and no independent peer-model process. Do not claim that tools were invoked, code was run, measurements were taken, or an independent reviewer approved the result. Any critique is model-generated and must be labeled as such.
-
-Your task is to draft an analysis for the following directive:
+Your task is to produce a rigorous model-generated analysis for the following directive:
 "${directive}"
+
+Execution constraints:
+- You do not have access to external tools, a shell, a browser, files, or a code runtime in this endpoint.
+- Do not claim that code was run, calculations were independently verified, external data was fetched, or tools were invoked.
+- The peer reviewer is a persona for a generated critique, not a separately executing agent.
+- Use an empty toolCalls array. Distinguish derived estimates from measured or experimentally verified results.
 
 You must return a single, strictly valid JSON object (and NOTHING else) matching this exact JSON schema:
 {
@@ -576,20 +591,63 @@ Draft technical reasoning, proposed equations, and illustrative code. Do not inv
         }
       }
 
-      if (rawJson) {
-        try {
-          const clean = rawJson.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
-          const parsed = JSON.parse(clean);
-          return res.json(parsed);
-        } catch (parseErr) {
-          console.warn("[AgentTask] JSON parse error, falling back to structured assembly:", parseErr);
-        }
+      if (!rawJson) {
+        return res.status(502).json({
+          error: "Agent model did not return a response. No task was completed.",
+          code: "AGENT_MODEL_UNAVAILABLE"
+        });
       }
 
-      return res.status(rawJson ? 502 : 503).json({
-        error: rawJson ? "agent_response_invalid_json" : "agent_model_unavailable",
-        message: "No completed draft was returned. No synthetic deliverable or tool-execution claim was substituted."
-      });
+      let parsed: any;
+      try {
+        const clean = rawJson.replace(/^\u0060\u0060\u0060json\s*/i, "").replace(/^\u0060\u0060\u0060\s*/i, "").replace(/\u0060\u0060\u0060$/i, "").trim();
+        parsed = JSON.parse(clean);
+      } catch (parseErr) {
+        console.error("[AgentTask] Invalid JSON from model:", parseErr);
+        return res.status(502).json({
+          error: "Agent model returned invalid structured output. No task was completed.",
+          code: "AGENT_INVALID_OUTPUT"
+        });
+      }
+
+      const deliverable = parsed?.deliverable;
+      const critique = deliverable?.peerReviewCritique;
+      const requiredStrings = [
+        parsed?.phase1Thoughts,
+        parsed?.phase1Output,
+        parsed?.phase2Thoughts,
+        deliverable?.title,
+        deliverable?.executiveSummary,
+        deliverable?.technicalReportMarkdown,
+        critique?.reviewerName,
+        critique?.reviewerTitle
+      ];
+      const validCritique = critique &&
+        ["approved", "approved_with_revisions", "challenged"].includes(critique.verdict) &&
+        Array.isArray(critique.critiquePoints) &&
+        Array.isArray(critique.improvementsAdopted);
+      if (!requiredStrings.every(value => typeof value === "string" && value.trim().length > 0) ||
+          !Array.isArray(parsed?.toolCalls) || !validCritique ||
+          !Array.isArray(deliverable?.actionableRoadmap)) {
+        return res.status(502).json({
+          error: "Agent model output failed schema validation. No task was completed.",
+          code: "AGENT_SCHEMA_INVALID"
+        });
+      }
+
+      // This endpoint performs model analysis only. It does not execute tools,
+      // run supplied code, or invoke an independent reviewer agent.
+      parsed.toolCalls = [];
+      parsed.executionMetadata = {
+        mode: "model_analysis_only",
+        toolsExecuted: [],
+        peerReviewMode: "same_model_generated_critique",
+        independentlyVerified: false
+      };
+      deliverable.technicalReportMarkdown +=
+        "\n\n> **Execution boundary:** This deliverable is model-generated analysis. No external tools or supplied code were executed, and the critique is not an independent peer-agent review.";
+
+      return res.json(parsed);
 
     } catch (agentErr: any) {
       console.error("[AgentTask] Critical error in agent task handler:", agentErr);
@@ -897,8 +955,14 @@ Draft technical reasoning, proposed equations, and illustrative code. Do not inv
     });
   }
 
-  const PORT = process.env.NODE_ENV === "production" ? (Number(process.env.PORT) || 3000) : 3000;
-  const HOST = process.env.HOST || "0.0.0.0";
+  const PORT = Number(process.env.PORT || 3000);
+  const HOST = process.env.HOST || "127.0.0.1";
+  if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+    throw new Error("PORT must be an integer from 1 to 65535.");
+  }
+  if (!["127.0.0.1", "::1"].includes(HOST)) {
+    throw new Error("Elysium Gateway v0.1 is loopback-only. Use an authenticated SSH tunnel for remote access.");
+  }
   server.listen(PORT, HOST, () => {
     console.log(`[Server] Live on http://${HOST}:${PORT}`);
   });

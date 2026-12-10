@@ -241,8 +241,8 @@ export class AgentTaskService {
         },
         {
           id: 'phase_2',
-          name: 'Deep Domain Execution & Tool Invocations',
-          description: `Execute computational simulations, derive mathematical equations, and construct architectural specifications.`,
+          name: 'Model Analysis',
+          description: `Generate a technical analysis. No external tools or code execution are available in this phase.`,
           status: 'pending',
           thoughts: 'Awaiting completion of strategy formulation...',
           toolCalls: []
@@ -316,16 +316,16 @@ export class AgentTaskService {
             completedAt: new Date().toLocaleTimeString(),
             thoughts: taskResult.phase2Thoughts || `Executed core calculations and formal modeling. Verified dimensional consistency.`,
             toolCalls: [],
-            output: 'Model-generated draft received; code and calculations were not independently executed.'
+            output: 'Model-generated analysis returned. No external tools or code were executed.'
           },
           {
             ...initialTask.phases[2],
             status: 'completed',
             startedAt: new Date().toLocaleTimeString(),
             completedAt: new Date().toLocaleTimeString(),
-            thoughts: `The response contains a model-generated critique attributed to ${peerEntity.name}; no independent reviewer process was run.`,
+            thoughts: `A model-generated critique was produced for the selected reviewer persona: ${peerEntity.name}. It was not an independent agent execution.`,
             toolCalls: [],
-            output: 'Model-generated critique only; independent peer review was not performed.'
+            output: `Model-generated critique only; no independent reviewer agent was executed.`
           },
           {
             ...initialTask.phases[3],
@@ -334,7 +334,7 @@ export class AgentTaskService {
             completedAt: new Date().toLocaleTimeString(),
             thoughts: 'Synthesized final sovereign deliverable bundle.',
             toolCalls: [],
-            output: 'Draft artifact assembled from one model response; no independent verification or archival write occurred.'
+            output: 'Model-generated deliverable saved to local task history; no external execution was performed.'
           }
         ],
         deliverable: taskResult.deliverable,
@@ -347,26 +347,24 @@ export class AgentTaskService {
       return completedTask;
 
     } catch (err: any) {
-      const failureReason = err instanceof Error ? err.message : String(err);
-      const failedAt = new Date().toISOString();
+      const message = err instanceof Error ? err.message : String(err);
       const failedTask: AgentTaskRecord = {
         ...initialTask,
-        status: 'failed',
-        completedAt: failedAt,
+        status: "failed",
+        completedAt: new Date().toISOString(),
         progressPercent: 0,
-        failureReason,
-        executionNote: 'The request did not complete. No fallback deliverable was fabricated.',
         phases: initialTask.phases.map(phase => ({
           ...phase,
-          status: 'failed',
-          completedAt: new Date().toLocaleTimeString(),
-          thoughts: 'Execution did not complete; no output was accepted as a successful result.',
-          output: failureReason
+          status: "failed",
+          completedAt: new Date().toISOString(),
+          thoughts: "Execution stopped. No successful result was verified.",
+          output: message
         }))
       };
       this.saveTask(failedTask);
       onProgress?.(failedTask);
-      return failedTask;
+      throw new Error(message);
+
     }
   }
 }
