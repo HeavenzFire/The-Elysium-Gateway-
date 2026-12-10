@@ -6,6 +6,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, Modality, LiveServerMessage } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import { getCuratedFallbackBiography } from "./src/services/entityBiographyFallback";
+import { registerControlPlaneRoutes } from "./src/server/controlPlane/routes";
 
 async function startServer() {
   const app = express();
@@ -772,7 +773,9 @@ Deliver full technical rigor, genuine equations, working code, and an authentic 
     throw new Error("Elysium Gateway v0.1 is loopback-only. Use an authenticated SSH tunnel for remote access.");
   }
   server.listen(PORT, HOST, () => {
-    console.log(`[Server] Live on http://${HOST}:${PORT}`);
+    const address = server.address();
+    const boundPort = typeof address === "object" && address ? address.port : PORT;
+    console.log(`[Server] Live on http://${HOST}:${boundPort}`);
   });
 }
 
