@@ -1,6 +1,7 @@
 import "dotenv/config";
 import express from "express";
 import http from "http";
+import { randomUUID } from "node:crypto";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, Modality, LiveServerMessage } from "@google/genai";
@@ -15,6 +16,204 @@ async function startServer() {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     next();
+  });
+
+  // Local-only master bridge. Disabled by default; never tunnels to a remote host.
+  const MASTER_LOCAL = Object.freeze({
+    dashboard: "http://127.0.0.1:8800",
+    taskInbox: "http://127.0.0.1:18796",
+    orchestrator: "http://127.0.0.1:18797",
+    inference: "http://127.0.0.1:11800",
+    meshBridge: "http://127.0.0.1:8081"
+  });
+  const masterBridgeEnabled = () => process.env.HF_MASTER_BRIDGE_ENABLED === "true";
+  const isLoopbackHost = (value: string) => ["127.0.0.1", "localhost", "::1", "[::1]"].includes(String(value || "").toLowerCase());
+
+  function requireMasterBridge(req: any, res: any): boolean {
+    if (!masterBridgeEnabled()) {
+      res.status(503).json({ ok: false, enabled: false, error: "master_bridge_disabled" });
+      return false;
+    }
+    let originHost = req.hostname;
+    const origin = req.get("origin");
+    if (origin) {
+      try { originHost = new URL(origin).hostname; }
+      catch { res.status(403).json({ ok: false, error: "invalid_origin" }); return false; }
+    }
+    if (!isLoopbackHost(req.hostname) || !isLoopbackHost(originHost)) {
+      res.status(403).json({ ok: false, error: "master_bridge_requires_loopback_origin" });
+      return false;
+    }
+    return true;
+  }
+
+  async function masterLocalJson(url: string, init: RequestInit & { timeoutMs?: number } = {}) {
+    const { timeoutMs = 2500, ...requestInit } = init;
+    const response = await fetch(url, {
+      ...requestInit,
+      headers: { accept: "application/json", ...(requestInit.headers || {}) },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const raw = await response.text();
+    let data: any;
+    try { data = JSON.parse(raw); }
+    catch { data = { ok: false, error: "invalid_local_service_json" }; }
+    return { ok: response.ok, status: response.status, data };
+  }
+
+  function relayMasterResult(res: any, result: { status: number; data: any }) {
+    return res.status(result.status).json(result.data);
+  }
+
+  function masterUnavailable(res: any, error: any) {
+    return res.status(503).json({ ok: false, error: "local_service_unavailable", detail: String(error?.message || error).slice(0, 240) });
+  }
+
+  app.get("/api/master/status", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const probe = async (url: string) => {
+        try { return await masterLocalJson(url); }
+        catch (error) { return { ok: false, status: 503, data: { ok: false, error: String(error?.message || error).slice(0, 160) } }; }
+      };
+      const [dashboard, taskInbox, inference, meshBridge, orchestrator] = await Promise.all([
+        probe(MASTER_LOCAL.dashboard + "/health"),
+        probe(MASTER_LOCAL.taskInbox + "/health"),
+        probe(MASTER_LOCAL.inference + "/health"),
+        probe(MASTER_LOCAL.meshBridge + "/health"),
+        probe(MASTER_LOCAL.orchestrator + "/health")
+      ]);
+      res.json({
+        ok: true,
+        enabled: true,
+        services: {
+          dashboard: { ok: dashboard.ok, details: dashboard.data },
+          taskInbox: { ok: taskInbox.ok, details: taskInbox.data },
+          inference: { ok: inference.ok, details: inference.data },
+          meshBridge: { ok: meshBridge.ok, details: meshBridge.data },
+          orchestrator: { ok: orchestrator.ok, details: orchestrator.data, error: orchestrator.ok ? undefined : "orchestrator_offline" }
+        }
+      });
+    } catch (error) { masterUnavailable(res, error); }
+  });
+
+  app.get("/api/master/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.dashboard + "/api/inbox/tasks");
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    const goal = req.body?.goal;
+    if (typeof goal !== "string" || !goal.trim() || goal.length > 4000) {
+      return res.status(400).json({ ok: false, error: "goal_required_max_4000_chars" });
+    }
+    const now = new Date().toISOString();
+    const taskRecord = {
+      schema: "heavenzfire.shared-task.v1",
+      taskId: randomUUID(),
+      source: "elysium-gateway-master",
+      goal: goal.trim(),
+      status: "proposed",
+      approvalState: "pending",
+      evidence: [],
+      createdAt: now,
+      updatedAt: now,
+      metadata: { approvalRequired: true, executionAllowed: false, proposalOnly: true }
+    };
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.taskInbox + "/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ taskRecord })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/dispatch-approved", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    if (req.body?.approved !== true || typeof req.body?.taskId !== "string" || !req.body.taskId.trim()) {
+      return res.status(400).json({ ok: false, error: "explicit_approval_and_taskId_required" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.dashboard + "/api/inbox/dispatch-approved", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ approved: true, taskId: req.body.taskId })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.get("/api/master/orchestrator/agents", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/agents");
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.get("/api/master/orchestrator/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks");
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/orchestrator/tasks", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    const goal = req.body?.goal;
+    const candidateCommit = req.body?.candidateCommit;
+    if (typeof goal !== "string" || !goal.trim() || goal.length > 4000) {
+      return res.status(400).json({ ok: false, error: "goal_required_max_4000_chars" });
+    }
+    if (candidateCommit !== undefined && (typeof candidateCommit !== "string" || !/^[a-f0-9]{40}$/i.test(candidateCommit))) {
+      return res.status(400).json({ ok: false, error: "candidate_commit_must_be_40_character_sha" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ goal: goal.trim(), ...(candidateCommit ? { candidateCommit } : {}) })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/orchestrator/tasks/:taskId/approve", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    if (req.body?.approve !== true || !/^[0-9a-f-]{36}$/i.test(req.params.taskId)) {
+      return res.status(400).json({ ok: false, error: "explicit_approval_and_valid_task_id_required" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks/" + encodeURIComponent(req.params.taskId) + "/approve", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ approve: true })
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
+  });
+
+  app.post("/api/master/orchestrator/tasks/:taskId/run", async (req, res) => {
+    if (!requireMasterBridge(req, res)) return;
+    if (!/^[0-9a-f-]{36}$/i.test(req.params.taskId)) {
+      return res.status(400).json({ ok: false, error: "valid_task_id_required" });
+    }
+    try {
+      const result = await masterLocalJson(MASTER_LOCAL.orchestrator + "/api/tasks/" + encodeURIComponent(req.params.taskId) + "/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+        timeoutMs: 180000
+      });
+      return relayMasterResult(res, result);
+    } catch (error) { return masterUnavailable(res, error); }
   });
 
   const server = http.createServer(app);
@@ -307,7 +506,7 @@ A concluding paragraph describing their lasting impact on civilization and moder
 
       console.log("[AgentTask] Starting bounded model-analysis request.");
 
-      const agentSystemInstruction = `You are an Autonomous Sovereign Agent representing ${assignedEntityName} (${assignedEntityTitle || 'Master Thinker'}), working in collaboration with peer reviewer ${peerReviewerName} (${peerReviewerTitle || 'Dialectical Critic'}) within the Elysium Gateway Council.
+      const agentSystemInstruction = `You are a single-model drafting assistant representing ${assignedEntityName} (${assignedEntityTitle || 'Master Thinker'}) within the Elysium Gateway Council.
 
 Your task is to produce a rigorous model-generated analysis for the following directive:
 "${directive}"
@@ -323,14 +522,7 @@ You must return a single, strictly valid JSON object (and NOTHING else) matching
   "phase1Thoughts": "Your cognitive decomposition, first principles identified, and strategic plan.",
   "phase1Output": "Summary of strategic milestones.",
   "phase2Thoughts": "Your deep technical modeling and equations/algorithms constructed.",
-  "toolCalls": [
-    {
-      "toolName": "name_of_specialized_tool_called",
-      "inputDescription": "Description of what was fed into the tool",
-      "outputSummary": "Empirical or mathematical output computed",
-      "durationMs": 650
-    }
-  ],
+  "toolCalls": [],
   "deliverable": {
     "title": "Clear formal title of the deliverable",
     "executiveSummary": "2-3 paragraphs of rigorous executive synthesis in the distinctive voice of ${assignedEntityName}.",
@@ -374,7 +566,7 @@ Lead Agent: ${assignedEntityName}
 Peer Reviewer: ${peerReviewerName}
 Resonant Solfeggio Frequency: ${frequency}Hz
 
-Deliver full technical rigor, genuine equations, working code, and an authentic dialectical peer review critique. Output valid JSON only.`;
+Draft technical reasoning, proposed equations, and illustrative code. Do not invent empirical results or claim execution. The critique is model-generated, not independent. Output valid JSON only.`;
 
       const candidateModels = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-2.0-flash", "gemini-flash-latest"];
       let rawJson = "";
