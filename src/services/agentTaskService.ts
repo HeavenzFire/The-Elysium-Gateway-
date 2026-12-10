@@ -57,6 +57,8 @@ export interface AgentTaskRecord {
   deliverable?: AgentTaskDeliverable;
   vocalDebrief?: string;
   progressPercent: number;
+  executionNote?: string;
+  failureReason?: string;
 }
 
 export interface MissionPreset {
@@ -292,7 +294,8 @@ export class AgentTaskService {
 
       const taskResult = await response.json();
 
-      // Update task phases with realistic timestamps and detailed data
+      // This legacy endpoint returns one model-generated draft, not a real multi-agent run.
+      // Model-reported tool calls are not evidence that tools actually executed.
       const completedTask: AgentTaskRecord = {
         ...initialTask,
         status: 'completed',
@@ -335,7 +338,8 @@ export class AgentTaskService {
           }
         ],
         deliverable: taskResult.deliverable,
-        vocalDebrief: taskResult.vocalDebrief || `Task complete. I, ${primaryEntity.name}, have resolved your directive. Review the synthesized architecture.`
+        executionNote: 'Single-model draft only. No external tool execution, independent peer-model review, code execution, or source verification occurred.',
+        vocalDebrief: taskResult.vocalDebrief || 'A draft response is ready for review. Validate its claims and any code before relying on it.'
       };
 
       this.saveTask(completedTask);

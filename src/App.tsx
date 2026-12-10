@@ -68,7 +68,7 @@ import { RealityDistortionGauge } from './components/RealityDistortionGauge';
 import { MicrodimensionalUniverseModal } from './components/MicrodimensionalUniverseModal';
 import { HyperSpatial8DPortal } from './components/HyperSpatial8DPortal';
 import { AgenticTaskConsole } from './components/AgenticTaskConsole';
-import ControlPlaneDashboard from './components/ControlPlaneDashboard';
+import MasterControlPanel from './components/MasterControlPanel';
 
 // Entity Roster Definitions
 const ROOM_1_DESIGN_ENTITIES: EntityId[] = [
@@ -543,6 +543,9 @@ export default function App() {
 
       {/* Hidden camera element for presence */}
       <video ref={videoRef} autoPlay playsInline className="hidden" />
+
+      {/* Unified Field master control and local-only service bridge */}
+      <MasterControlPanel />
 
       {/* ========================================================================= */}
       {/* MASTER TOP NAVIGATION BAR */}

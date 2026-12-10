@@ -12,8 +12,8 @@
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/controlPlaneRegistry.test.ts tests/taskEvidenceLedger.test.ts",
-    "test:control-plane": "tsx --test tests/controlPlaneRegistry.test.ts tests/taskEvidenceLedger.test.ts"
+    "test:master": "node --test tests/master-agent-registry.test.mjs",
+    "start:master": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\\\scripts\\\\Start-Elysium-Master.ps1"
   },
   "dependencies": {
     "@google/genai": "^2.17.1",
@@ -24,8 +24,8 @@
     "clsx": "^2.1.1",
     "d3": "^7.9.0",
     "dotenv": "^17.2.3",
-    "express": "^4.21.2",
-    "firebase": "^13.0.0",
+    "express": "^4.22.3",
+    "firebase": "^13.5.0",
     "idb": "^8.0.3",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
@@ -35,7 +35,7 @@
     "tailwind-merge": "^3.5.0",
     "three": "^0.183.2",
     "vite": "^8.3.5",
-    "ws": "^8.21.0"
+    "ws": "^8.23.2"
   },
   "devDependencies": {
     "@types/d3": "^7.4.3",

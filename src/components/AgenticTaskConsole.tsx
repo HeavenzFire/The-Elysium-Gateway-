@@ -144,9 +144,9 @@ export const AgenticTaskConsole: React.FC<AgenticTaskConsoleProps> = ({
 
       setCurrentTask(completedTask);
       setTaskHistory(AgentTaskService.loadTasks());
-      setActiveTab('deliverable');
+      setActiveTab(completedTask.status === 'completed' ? 'deliverable' : 'live_execution');
 
-      // Automatically speak vocal debrief
+      // Automatically speak vocal debrief only for a returned draft
       if (completedTask.vocalDebrief) {
         setIsSpeakingDebrief(true);
         speakEntityMessage(activeEntityData, completedTask.vocalDebrief, () => {
@@ -236,7 +236,7 @@ ${currentTask.deliverable.schematicDiagram ? `\n## Architectural Schematic\n\`\`
                   Sovereign Agentic Task Sanctum
                 </h2>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                  Autonomous Multi-Agent Loop
+                  Legacy single-model draft
                 </span>
                 {isExecuting && (
                   <span className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 animate-pulse">
@@ -246,7 +246,7 @@ ${currentTask.deliverable.schematicDiagram ? `\n## Architectural Schematic\n\`\`
                 )}
               </div>
               <p className="text-xs text-white/50 font-mono">
-                Axiomatic Decomposition · Multi-Step Tool Execution · Dialectical Peer Review · Tangible Artifact Synthesis
+                One model response · No external tools · No independent peer review · Draft only
               </p>
             </div>
           </div>
